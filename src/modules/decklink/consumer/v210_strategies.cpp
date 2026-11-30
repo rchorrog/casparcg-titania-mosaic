@@ -21,9 +21,12 @@
 
 #include "../StdAfx.h"
 
-#ifdef USE_SIMDE
+#if defined(USE_SIMDE) && defined(__AVX2__)
 #define SIMDE_ENABLE_NATIVE_ALIASES
 #include <simde/x86/avx2.h>
+#else
+// Sin AVX2 los alias de simde chocan con los tipos de immintrin.h; aqui solo se usa SSE2
+#include <immintrin.h>
 #endif
 
 #include <type_traits>
