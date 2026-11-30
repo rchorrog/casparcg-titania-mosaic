@@ -64,6 +64,7 @@ std::vector<int32_t> create_int_matrix(const std::vector<float>& matrix)
     return int_matrix;
 };
 
+#ifdef __AVX2__
 inline void rgb_to_yuv_avx2(__m256i                     pixel_pairs[4],
                             const std::vector<int32_t>& color_matrix,
                             __m256i*                    luma_out,
@@ -154,6 +155,7 @@ inline void pack_v210_avx2(__m256i luma[6], __m256i chroma[6], __m128i** v210_de
         chroma_ptr += 6;
     }
 }
+#endif
 
 template <typename T = uint16_t>
 struct ARGBPixel
@@ -326,7 +328,12 @@ class v210_strategy
             const int NUM_THREADS     = 6;
             auto      rows_per_thread = decklink_format_desc.height / NUM_THREADS;
             size_t    dest_line_bytes = get_row_bytes(decklink_format_desc.width);
-            int       fullspeed_x_batches = pixels_to_copy / 48;
+#ifdef __AVX2__
+            int fullspeed_x_batches = pixels_to_copy / 48;
+#else
+            // Sin AVX2 (CPU antiguas): toda la fila por la ruta escalar pack_v210
+            int fullspeed_x_batches = 0;
+#endif
             int       rest_x_pixels       = pixels_to_copy - fullspeed_x_batches * 48;
             tbb::parallel_for(0, NUM_THREADS, [&](int thread_index) {
                 auto start_y = firstLine + thread_index * rows_per_thread;
@@ -359,6 +366,7 @@ class v210_strategy
 
                     auto src = reinterpret_cast<const ARGBPixel<T>*>(frame.image_data(0).data()) +
                                (src_y * channel_format_desc.width + config.src_x);
+#ifdef __AVX2__
                     // Pack pixels in batches of 48
                     for (int batch_index_x = 0; batch_index_x < fullspeed_x_batches; batch_index_x++) {
                         const __m256i* pixeldata = reinterpret_cast<const __m256i*>(src);
@@ -403,6 +411,7 @@ class v210_strategy
 
                         src += 48; // Move to the next batch of pixels
                     }
+#endif
 
                     // Pack the final pixels one by one
                     if (rest_x_pixels > 0) {
