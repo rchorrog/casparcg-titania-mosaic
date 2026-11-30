@@ -187,6 +187,11 @@ class Decoder
     int64_t                                                   nopts_dropped    = 0;
     int64_t                                                   outliers_dropped = 0;
 
+    /// Vueltas del PTS de 33 bits de MPEG-TS ya desenrolladas (hilo de decodificación): lo que se
+    /// suma a cada pts para que la línea de tiempo siga continua. Ver el punto de detección.
+    int64_t wrap_offset     = 0;
+    int64_t wraps_unwrapped = 0;
+
     /// Set by the decode thread when the source's timeline jumps; consumed once by the
     /// producer thread, which rebuilds the filter graph. See the detection site below for why
     /// it cannot be done anywhere later.
@@ -388,6 +393,35 @@ class Decoder
                                                         << ") " << what << " (" << counter << " so far)";
                                 }
                             };
+
+                            // ── VUELTA DEL PTS DE 33 BITS (2026-11-30) ──────────────────────
+                            // Con -copyts (toda señal con Backup, ver MosaicSignalService de Titania)
+                            // llega el PTS crudo del origen, que da la vuelta cada 2^33 / 90 kHz
+                            // (~26,5 h). ffmpeg en el docker la corrige solo respecto a su referencia
+                            // de arranque, así que tarde o temprano entra aquí un salto de una vuelta
+                            // exacta (95443,7 s visto en mosaicblg4 el 29/11/2026). No es un salto del
+                            // origen: se desenrolla, y la línea de tiempo sigue continua sin
+                            // reconstruir filtros (cada reconstrucción es una ocasión de que aresample
+                            // vea un hueco). Solo cuenta un salto que sea un múltiplo de vueltas con
+                            // el mismo margen (threshold) que el resto de la detección.
+                            if (av_frame->pts != AV_NOPTS_VALUE) {
+                                av_frame->pts += wrap_offset;
+                                const auto wrap = av_rescale_q(int64_t{1} << 33, {1, 90000}, st->time_base);
+                                if (next_pts != AV_NOPTS_VALUE && wrap > 0) {
+                                    const auto delta = av_frame->pts - next_pts;
+                                    const auto turns = (delta + (delta >= 0 ? wrap / 2 : -wrap / 2)) / wrap;
+                                    if (turns != 0 && std::abs(delta - turns * wrap) <= threshold) {
+                                        wrap_offset -= turns * wrap;
+                                        av_frame->pts -= turns * wrap;
+                                        wraps_unwrapped += 1;
+                                        CASPAR_LOG(warning)
+                                            << "[ffmpeg] decoder (" << av_get_media_type_string(ctx->codec_type) << ") "
+                                            << (owner && owner->url ? owner->url : "") << ": 33-bit PTS wrap ("
+                                            << turns << " turn(s)); unwrapped, timeline kept (" << wraps_unwrapped
+                                            << " so far)";
+                                    }
+                                }
+                            }
 
                             if (av_frame->pts == AV_NOPTS_VALUE) {
                                 if (!held.empty() || next_pts == AV_NOPTS_VALUE) {
@@ -989,6 +1023,11 @@ struct AVProducer::Impl
     int64_t                      audio_seed_         = AV_NOPTS_VALUE; // start_time del último reset()
     int64_t                      audio_realignments_ = 0;
 
+    /// Tope del relleno de aresample (ver run()): hasta dónde se le ha dado audio a `audio_filter_`
+    /// desde el último reset(), en AV_TIME_BASE; y cuántas veces se ha tenido que reconstruir.
+    int64_t audio_in_end_         = AV_NOPTS_VALUE;
+    int64_t audio_padding_resets_ = 0;
+
     std::atomic<int64_t> start_{AV_NOPTS_VALUE};
     std::atomic<int64_t> duration_{AV_NOPTS_VALUE};
     std::atomic<int64_t> input_duration_{AV_NOPTS_VALUE};
@@ -1414,6 +1453,38 @@ struct AVProducer::Impl
                 frame.start_time = start_time;
                 frame.pts        = av_rescale_q(frame.audio->pts, tb, TIME_BASE_Q) - start_time;
                 frame.duration   = av_rescale_q(frame.audio->nb_samples, {1, sr}, TIME_BASE_Q);
+
+                // ── TOPE DEL RELLENO DE ARESAMPLE (2026-11-30) ──────────────────────────────
+                // aresample (async, ver Filter) rellena con silencio cualquier hueco entre el pts
+                // que recibe y el que espera, sin límite: un hueco de horas son gigas reservados de
+                // golpe ("Failed to compensate for timestamp delta of 14498 s" en mosaicblg4, 30/11)
+                // que la capa arrastra hasta el siguiente PLAY. align_audio cierra los huecos de la
+                // entrada, pero algunos se le han escapado (39 en blg4 del 20 al 30/11, por un camino
+                // aún sin identificar) y, acumulados, dejaron a CasparCG sin memoria y congelado.
+                // Red de seguridad que no depende de la causa: el audio que sale del filtro no puede
+                // ir más de kMaxAudioPaddingS por detrás del último que entró. Si va, es relleno: se
+                // reconstruye el grafo (libera ese buffer y vuelve a sembrar en el tiempo actual del
+                // origen) y queda en el log con la capa y las marcas para encontrar ese camino.
+                if (audio_in_end_ != AV_NOPTS_VALUE && frame.audio->pts != AV_NOPTS_VALUE) {
+                    constexpr int64_t kMaxAudioPaddingS = 5;
+                    const auto        out_end           = av_rescale_q(frame.audio->pts, tb, TIME_BASE_Q) +
+                                           av_rescale_q(frame.audio->nb_samples, {1, sr}, TIME_BASE_Q);
+                    const auto lag = audio_in_end_ - out_end;
+                    if (lag > kMaxAudioPaddingS * AV_TIME_BASE) {
+                        audio_padding_resets_ += 1;
+                        CASPAR_LOG(warning)
+                            << print() << " audio filter " << static_cast<double>(lag) / AV_TIME_BASE
+                            << " s behind its input (aresample padding); rebuilding filters ("
+                            << audio_padding_resets_ << " so far) | in_end="
+                            << static_cast<double>(audio_in_end_) / AV_TIME_BASE
+                            << " out_end=" << static_cast<double>(out_end) / AV_TIME_BASE << " seed="
+                            << (audio_seed_ != AV_NOPTS_VALUE ? static_cast<double>(audio_seed_) / AV_TIME_BASE : -1.0)
+                            << " start_time=" << static_cast<double>(start_time) / AV_TIME_BASE
+                            << " realignments=" << audio_realignments_ << " discontinuities=" << discontinuities_;
+                        filters_stale_ = true;
+                        audio_in_end_  = AV_NOPTS_VALUE;
+                    }
+                }
             }
 
             frame.frame = core::draw_frame(
@@ -1841,6 +1912,11 @@ struct AVProducer::Impl
                         continue;
                     }
                     FF_RET(ret, "av_buffersrc_write_frame");
+                    if (frame->nb_samples > 0 && frame->sample_rate > 0 && frame->pts != AV_NOPTS_VALUE) {
+                        const auto end = av_rescale_q(frame->pts, it->second.time_base(), TIME_BASE_Q) +
+                                         av_rescale_q(frame->nb_samples, {1, frame->sample_rate}, TIME_BASE_Q);
+                        audio_in_end_ = audio_in_end_ == AV_NOPTS_VALUE ? end : std::max(audio_in_end_, end);
+                    }
                 }
                 result = true;
             }
@@ -1921,6 +1997,7 @@ struct AVProducer::Impl
         // Filtros nuevos sembrados en start_time: la línea de tiempo del audio vuelve a empezar ahí.
         audio_seed_ = start_time;
         audio_timelines_.clear();
+        audio_in_end_ = AV_NOPTS_VALUE;
 
         video_filter_ = Filter(vfilter_, input_, decoders_, start_time, AVMEDIA_TYPE_VIDEO, format_desc_);
         audio_filter_ = Filter(afilter_, input_, decoders_, start_time, AVMEDIA_TYPE_AUDIO, format_desc_);
