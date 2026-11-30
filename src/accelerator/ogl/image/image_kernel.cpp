@@ -189,8 +189,11 @@ struct image_kernel::impl
             params.layer_key->bind(static_cast<int>(texture_id::layer_key));
         }
 
-        const auto is_hd       = params.pix_desc.planes.at(0).height > 700;
-        const auto color_space = is_hd ? params.pix_desc.color_space : core::color_space::bt601;
+        // La matriz es siempre la que trae el frame. Upstream forzaba BT.601 en toda capa de 700
+        // líneas o menos ("pequeña = SD"), diga lo que diga la marca: las casillas de un mosaico
+        // (270 líneas de una fuente HD BT.709) salían con el color desplazado. Esa suposición vive
+        // ahora solo donde la marca falta (get_color_space del producer ffmpeg, image_producer).
+        const auto color_space = params.pix_desc.color_space;
 
         const float color_matrices[3][9] = {
             {1.0, 0.0, 1.402, 1.0, -0.344, -0.509, 1.0, 1.772, 0.0},                          // bt.601

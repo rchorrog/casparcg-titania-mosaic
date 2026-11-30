@@ -117,6 +117,13 @@ core::color_space get_color_space(const std::shared_ptr<AVFrame>& video)
             case AVColorSpace::AVCOL_SPC_SMPTE240M:
                 result = core::color_space::bt601;
                 break;
+            case AVColorSpace::AVCOL_SPC_UNSPECIFIED:
+                // Sin marca: 700 líneas o menos = SD (BT.601). Es la regla que antes aplicaba
+                // image_kernel a TODA capa pequeña aunque trajera marca; aquí solo cubre la falta de
+                // marca, así que un media SD sin marca se pinta igual que siempre. Las casillas de
+                // mosaico (NUT no transporta la marca) la reciben explícita con VF setparams.
+                result = video->height > 700 ? core::color_space::bt709 : core::color_space::bt601;
+                break;
             default:
                 break;
         }

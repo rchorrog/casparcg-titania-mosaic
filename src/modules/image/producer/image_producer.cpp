@@ -34,6 +34,12 @@
 
 #include <utility>
 
+extern "C" {
+#define __STDC_CONSTANT_MACROS
+#define __STDC_LIMIT_MACROS
+#include <libavutil/frame.h>
+}
+
 namespace caspar { namespace image {
 
 struct image_producer : public core::frame_producer
@@ -43,6 +49,14 @@ struct image_producer : public core::frame_producer
     const spl::shared_ptr<core::frame_factory> frame_factory_;
     const uint32_t                             length_ = 0;
     core::draw_frame                           frame_;
+
+    // Matriz con la que se pintaba hasta que image_kernel dejó de forzar BT.601 en capas de 700
+    // líneas o menos: solo cuenta para imágenes YUV (un JPEG pequeño sigue siendo BT.601); las RGB/BGRA
+    // no pasan por la matriz.
+    core::color_space legacy_color_space(const std::shared_ptr<AVFrame>& av_frame) const
+    {
+        return av_frame && av_frame->height > 700 ? core::color_space::bt709 : core::color_space::bt601;
+    }
 
     image_producer(const spl::shared_ptr<core::frame_factory>& frame_factory,
                    std::wstring                                description,
@@ -57,7 +71,7 @@ struct image_producer : public core::frame_producer
             av_frame = convert_image_frame(av_frame, AV_PIX_FMT_BGRA);
 
         auto frame =
-            ffmpeg::make_frame(this, *frame_factory, av_frame, nullptr, core::color_space::bt709, scale_mode, true);
+            ffmpeg::make_frame(this, *frame_factory, av_frame, nullptr, legacy_color_space(av_frame), scale_mode, true);
         frame_ = core::draw_frame(std::move(frame));
 
         state_["file/path"] = description_;
@@ -78,7 +92,7 @@ struct image_producer : public core::frame_producer
             av_frame = convert_image_frame(av_frame, AV_PIX_FMT_BGRA);
 
         auto frame =
-            ffmpeg::make_frame(this, *frame_factory, av_frame, nullptr, core::color_space::bt709, scale_mode, true);
+            ffmpeg::make_frame(this, *frame_factory, av_frame, nullptr, legacy_color_space(av_frame), scale_mode, true);
         frame_ = core::draw_frame(std::move(frame));
 
         CASPAR_LOG(info) << print() << L" Initialized";
