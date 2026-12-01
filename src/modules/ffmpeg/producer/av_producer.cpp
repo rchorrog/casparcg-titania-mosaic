@@ -36,6 +36,7 @@ extern "C" {
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
@@ -609,7 +610,8 @@ struct Filter
            std::map<int, Decoder>&        streams,
            int64_t                        start_time,
            AVMediaType                    media_type,
-           const core::video_format_desc& format_desc)
+           const core::video_format_desc& format_desc,
+           bool                           audio_follows_video = false)
     {
         // ONE snapshot of the input's context for the whole construction, also handed to every
         // decoder created here: a reconnect on the read thread can replace the context at any
@@ -654,10 +656,17 @@ struct Filter
                     break;
                 }
             }
-            filter_spec += (boost::format(",aresample=async=1000:first_pts=%d:min_comp=0.01:osr=%d,"
-                                          "asetnsamples=n=1024:p=0") %
-                            av_rescale_q(start_time, TIME_BASE_Q, tb) % format_desc.audio_sample_rate)
-                               .str();
+            if (audio_follows_video) {
+                // El audio sigue al vídeo (ver AVProducer::Impl::audio_follows_video_): aresample solo
+                // convierte formato y frecuencia. Sin async ni first_pts no compensa nada por marcas de
+                // tiempo, así que un hueco o un salto de pts nunca se convierte en silencio reservado.
+                filter_spec += (boost::format(",aresample=osr=%d") % format_desc.audio_sample_rate).str();
+            } else {
+                filter_spec += (boost::format(",aresample=async=1000:first_pts=%d:min_comp=0.01:osr=%d,"
+                                              "asetnsamples=n=1024:p=0") %
+                                av_rescale_q(start_time, TIME_BASE_Q, tb) % format_desc.audio_sample_rate)
+                                   .str();
+            }
         }
 
         AVFilterInOut* outputs = nullptr;
@@ -1028,6 +1037,23 @@ struct AVProducer::Impl
     int64_t audio_in_end_         = AV_NOPTS_VALUE;
     int64_t audio_padding_resets_ = 0;
 
+    /// ── EL AUDIO SIGUE AL VÍDEO (2026-12-01, `configuration.ffmpeg.producer.audio-follows-video`) ──
+    /// En Mosaic se monitoriza vídeo; el audio es secundario y no puede desestabilizar nada. Con la
+    /// opción activa el vídeo marca el ritmo: cada frame sale en cuanto hay vídeo, con el audio que
+    /// haya en `audio_fifo_` en ese momento. Si falta, ese frame lleva silencio (solo su cadencia, no el
+    /// hueco); si sobra más de audio_max_queue_s_, se descarta lo más antiguo. Los pts del audio no se
+    /// usan: saltos, vueltas de 33 bits o desfases del origen no pueden reservar memoria ni parar el
+    /// vídeo. Memoria acotada por diseño: como mucho audio_max_queue_s_ de audio por capa. A cambio la
+    /// sincronía labial es la mejor posible (el orden de llegada), con un error de hasta ese margen
+    /// tras un corte de audio. Desactivada = comportamiento anterior, exactamente.
+    const double                        audio_max_queue_s_  = 0.5;
+    bool                                audio_follows_video_ = false;
+    std::shared_ptr<AVAudioFifo>        audio_fifo_;
+    int                                 audio_fifo_channels_ = 0;
+    std::atomic<int64_t>                audio_silence_frames_{0};   // frames que salieron con silencio (todo o parte)
+    std::atomic<int64_t>                audio_dropped_samples_{0};  // muestras descartadas por exceso de cola
+    std::atomic<int64_t>                audio_queue_samples_{0};    // tamaño actual de la cola (para INFO)
+
     std::atomic<int64_t> start_{AV_NOPTS_VALUE};
     std::atomic<int64_t> duration_{AV_NOPTS_VALUE};
     std::atomic<int64_t> input_duration_{AV_NOPTS_VALUE};
@@ -1141,7 +1167,8 @@ struct AVProducer::Impl
 
         // Same read-at-point-of-use pattern the module already uses for `threads` and
         // `auto-deinterlace`; no plumbing, and absent config means today's behaviour exactly.
-        governor_enabled_ = env::properties().get(L"configuration.ffmpeg.producer.sync.enabled", false);
+        governor_enabled_    = env::properties().get(L"configuration.ffmpeg.producer.sync.enabled", false);
+        audio_follows_video_ = env::properties().get(L"configuration.ffmpeg.producer.audio-follows-video", false);
         governor_target_ =
             std::max(1, env::properties().get(L"configuration.ffmpeg.producer.sync.target-frames", 4));
         governor_band_ =
@@ -1404,12 +1431,16 @@ struct AVProducer::Impl
                     progress |= video_filter_();
                 }
 
-                if (!audio_filter_.frame) {
+                if (audio_follows_video_) {
+                    progress |= drain_audio_into_queue();
+                } else if (!audio_filter_.frame) {
                     progress |= audio_filter_(audio_cadence[0]);
                 }
             }
 
-            if ((!video_filter_.frame && !video_filter_.eof) || (!audio_filter_.frame && !audio_filter_.eof)) {
+            // Con el audio siguiendo al vídeo, solo se espera al vídeo.
+            const bool waiting_audio = !audio_follows_video_ && !audio_filter_.frame && !audio_filter_.eof;
+            if ((!video_filter_.frame && !video_filter_.eof) || waiting_audio) {
                 if (!progress) {
                     if (warning_debounce++ % 500 == 100) {
                         if (!video_filter_.frame && !video_filter_.eof) {
@@ -1446,7 +1477,10 @@ struct AVProducer::Impl
                 frame.duration   = av_rescale_q(1, av_inv_q(fr), TIME_BASE_Q);
             }
 
-            if (audio_filter_.frame) {
+            if (audio_follows_video_) {
+                // pts y duración del frame son los del vídeo; el audio solo aporta muestras.
+                frame.audio = take_audio_for_frame(audio_cadence[0]);
+            } else if (audio_filter_.frame) {
                 frame.audio      = std::move(audio_filter_.frame);
                 const auto tb    = av_buffersink_get_time_base(audio_filter_.sink);
                 const auto sr    = av_buffersink_get_sample_rate(audio_filter_.sink);
@@ -1549,6 +1583,14 @@ struct AVProducer::Impl
         state_["sync/drops"]           = drops_;
         state_["sync/discontinuities"] = discontinuities_;
         state_["sync/reconnects"]      = input_.reconnects();
+
+        state_["audio/follows-video"] = audio_follows_video_;
+        if (audio_follows_video_) {
+            state_["audio/silence-frames"]  = audio_silence_frames_.load();
+            state_["audio/dropped-samples"] = audio_dropped_samples_.load();
+            state_["audio/queue-ms"] =
+                static_cast<double>(audio_queue_samples_.load()) * 1000.0 / format_desc_.audio_sample_rate;
+        }
 
         // **The ratchet, named.** Every repeat adds a frame of latency and every drop removes
         // one, so this is the accumulated slip in frames. Flat means governed; climbing means
@@ -1884,7 +1926,8 @@ struct AVProducer::Impl
                 continue;
             }
 
-            if (frame->data[0] && frame->nb_samples > 0) {
+            // Con el audio siguiendo al vídeo sus pts no se usan: no hay nada que realinear.
+            if (!audio_follows_video_ && frame->data[0] && frame->nb_samples > 0) {
                 align_audio(p.first, it->second.time_base(), *frame);
             }
 
@@ -1949,7 +1992,109 @@ struct AVProducer::Impl
 
         decoders_.clear();
 
+        // Un seek salta a otro punto del fichero: el audio en cola es de antes y ya no corresponde.
+        if (audio_fifo_) {
+            av_audio_fifo_reset(audio_fifo_.get());
+        }
+
         reset(time);
+    }
+
+    int audio_frame_channels(const AVFrame& f) const
+    {
+#if FFMPEG_NEW_CHANNEL_LAYOUT
+        return f.ch_layout.nb_channels;
+#else
+        return f.channels;
+#endif
+    }
+
+    /// Audio que sigue al vídeo (ver audio_follows_video_): saca a `audio_fifo_` todo el audio que el
+    /// filtro tenga listo, sin esperar, y recorta la cola a audio_max_queue_s_ descartando lo más
+    /// antiguo. Devuelve si ha sacado algo.
+    bool drain_audio_into_queue()
+    {
+        bool progress = false;
+        // Tope de vueltas por llamada: lo que no salga ahora sale en la siguiente pasada del bucle.
+        for (int i = 0; i < 64 && !audio_filter_.eof; ++i) {
+            if (!audio_filter_.frame && !audio_filter_(-1)) {
+                break; // EAGAIN: no hay más audio listo
+            }
+            progress = true;
+            auto f   = std::move(audio_filter_.frame);
+            if (!f || f->nb_samples <= 0) {
+                continue; // fin de la pista o frame vacío
+            }
+            const int channels = audio_frame_channels(*f);
+            if (channels <= 0) {
+                continue;
+            }
+            if (!audio_fifo_ || audio_fifo_channels_ != channels) {
+                // El sink entrega S32 entrelazado (ver Filter); un cambio de canales en la pista
+                // empieza una cola nueva.
+                audio_fifo_ = std::shared_ptr<AVAudioFifo>(
+                    av_audio_fifo_alloc(AV_SAMPLE_FMT_S32, channels, format_desc_.audio_sample_rate),
+                    [](AVAudioFifo* p) { av_audio_fifo_free(p); });
+                if (!audio_fifo_) {
+                    FF_RET(AVERROR(ENOMEM), "av_audio_fifo_alloc");
+                }
+                audio_fifo_channels_ = channels;
+            }
+            const auto ret =
+                av_audio_fifo_write(audio_fifo_.get(), reinterpret_cast<void**>(f->data), f->nb_samples);
+            FF_RET(ret, "av_audio_fifo_write");
+        }
+
+        if (audio_fifo_) {
+            const int max_samples = static_cast<int>(audio_max_queue_s_ * format_desc_.audio_sample_rate);
+            const int excess      = av_audio_fifo_size(audio_fifo_.get()) - max_samples;
+            if (excess > 0) {
+                av_audio_fifo_drain(audio_fifo_.get(), excess);
+                audio_dropped_samples_ += excess;
+            }
+            audio_queue_samples_ = av_audio_fifo_size(audio_fifo_.get());
+        }
+        return progress;
+    }
+
+    /// Audio que sigue al vídeo: las `nb_samples` (cadencia de este frame) más antiguas de la cola;
+    /// si no hay bastantes, el resto es silencio, solo de este frame. Sin pista de audio, sin audio
+    /// (como antes).
+    std::shared_ptr<AVFrame> take_audio_for_frame(int nb_samples)
+    {
+        if (nb_samples <= 0 || (!audio_fifo_ && audio_filter_.sources.empty())) {
+            return nullptr;
+        }
+
+        const int channels = audio_fifo_ ? audio_fifo_channels_ : 2;
+        auto      f        = alloc_frame();
+        f->format          = AV_SAMPLE_FMT_S32;
+        f->sample_rate     = format_desc_.audio_sample_rate;
+        f->nb_samples      = nb_samples;
+#if FFMPEG_NEW_CHANNEL_LAYOUT
+        av_channel_layout_default(&f->ch_layout, channels);
+#else
+        f->channels       = channels;
+        f->channel_layout = av_get_default_channel_layout(channels);
+#endif
+        FF(av_frame_get_buffer(f.get(), 0));
+
+        int got = 0;
+        if (audio_fifo_) {
+            got = std::max(0, av_audio_fifo_read(audio_fifo_.get(), reinterpret_cast<void**>(f->data), nb_samples));
+        }
+        if (got < nb_samples) {
+            av_samples_set_silence(f->data, got, nb_samples - got, channels, AV_SAMPLE_FMT_S32);
+            const auto silent = ++audio_silence_frames_;
+            if (silent == 1 || silent % 1500 == 0) {
+                // Latched: una señal sin audio daría 25 por segundo. 1500 frames = 1 min a 25 fps.
+                CASPAR_LOG(warning) << print() << " audio short for this frame (" << got << "/" << nb_samples
+                                    << " samples); filled with silence, video not held (" << silent
+                                    << " frames so far)";
+            }
+        }
+        audio_queue_samples_ = audio_fifo_ ? av_audio_fifo_size(audio_fifo_.get()) : 0;
+        return f;
     }
 
     /// Tope a la compensación de `aresample` (async=1000, ver Filter). Sin él, un hueco entre el pts
@@ -2000,7 +2145,8 @@ struct AVProducer::Impl
         audio_in_end_ = AV_NOPTS_VALUE;
 
         video_filter_ = Filter(vfilter_, input_, decoders_, start_time, AVMEDIA_TYPE_VIDEO, format_desc_);
-        audio_filter_ = Filter(afilter_, input_, decoders_, start_time, AVMEDIA_TYPE_AUDIO, format_desc_);
+        audio_filter_ =
+            Filter(afilter_, input_, decoders_, start_time, AVMEDIA_TYPE_AUDIO, format_desc_, audio_follows_video_);
 
         sources_.clear();
         for (auto& p : video_filter_.sources) {
