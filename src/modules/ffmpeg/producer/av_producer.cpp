@@ -558,6 +558,13 @@ class Decoder
         }
     }
 
+    /// Paquetes esperando a este decodificador (para el tope del audio que sigue al vídeo).
+    size_t queued_packets() const
+    {
+        boost::lock_guard<boost::mutex> lock(input_mutex);
+        return input.size();
+    }
+
     void push(std::shared_ptr<AVPacket> packet)
     {
         if (eof) {
@@ -1053,6 +1060,7 @@ struct AVProducer::Impl
     std::atomic<int64_t>                audio_silence_frames_{0};   // frames que salieron con silencio (todo o parte)
     std::atomic<int64_t>                audio_dropped_samples_{0};  // muestras descartadas por exceso de cola
     std::atomic<int64_t>                audio_queue_samples_{0};    // tamaño actual de la cola (para INFO)
+    std::atomic<int64_t>                audio_packets_dropped_{0};  // paquetes de audio perdidos con su decodificador lleno
 
     std::atomic<int64_t> start_{AV_NOPTS_VALUE};
     std::atomic<int64_t> duration_{AV_NOPTS_VALUE};
@@ -1588,6 +1596,7 @@ struct AVProducer::Impl
         if (audio_follows_video_) {
             state_["audio/silence-frames"]  = audio_silence_frames_.load();
             state_["audio/dropped-samples"] = audio_dropped_samples_.load();
+            state_["audio/dropped-packets"] = audio_packets_dropped_.load();
             state_["audio/queue-ms"] =
                 static_cast<double>(audio_queue_samples_.load()) * 1000.0 / format_desc_.audio_sample_rate;
         }
@@ -1880,6 +1889,24 @@ struct AVProducer::Impl
 
     bool want_packet()
     {
+        if (audio_follows_video_) {
+            // El vídeo marca también el ritmo de lectura: el audio se vacía sin esperar y siempre
+            // "pide", así que leer por él adelantaría la entrada al vídeo y acumularía paquetes de
+            // vídeo sin límite en su decodificador (medido en mosaic5 el 01/12: cola de audio
+            // siempre llena y un 6,6 % de audio descartado). Sin pista de vídeo, como antes.
+            bool has_video = false;
+            for (auto& p : decoders_) {
+                if (p.second.ctx && p.second.ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+                    has_video = true;
+                    if (p.second.want_packet()) {
+                        return true;
+                    }
+                }
+            }
+            if (has_video) {
+                return false;
+            }
+        }
         return std::any_of(decoders_.begin(), decoders_.end(), [](auto& p) { return p.second.want_packet(); });
     }
 
@@ -1899,7 +1926,15 @@ struct AVProducer::Impl
                 auto it = decoders_.find(packet->stream_index);
                 if (it != decoders_.end()) {
                     // TODO (fix): limit it->second.input.size()?
-                    it->second.push(std::move(packet));
+                    if (audio_follows_video_ && it->second.ctx && it->second.ctx->codec_type == AVMEDIA_TYPE_AUDIO &&
+                        it->second.queued_packets() >= 64) {
+                        // El audio es secundario: con 64 paquetes ya esperando a su decodificador, el
+                        // siguiente se pierde en vez de encolarse sin límite. Normalmente no pasa: su
+                        // salida se vacía sin esperar; el tope es holgado para no cortar ráfagas sanas.
+                        audio_packets_dropped_ += 1;
+                    } else {
+                        it->second.push(std::move(packet));
+                    }
                 }
             }
         }
