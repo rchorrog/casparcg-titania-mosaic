@@ -1442,7 +1442,22 @@ struct AVProducer::Impl
                 }
 
                 if (audio_follows_video_) {
-                    progress |= drain_audio_into_queue();
+                    // Varias vueltas alimentar -> sacar audio por frame. schedule() da a cada pista como
+                    // mucho un frame por llamada y solo si su entrada al filtro lo ha pedido; con varias
+                    // pistas, amerge las pide de una en una. El modo anterior compensaba dando vueltas al
+                    // bucle mientras faltaba audio; aquí el bucle ya no espera al audio, y con una sola
+                    // vuelta las pistas se alimentaban más despacio de lo que llegan: se llenaba su cola,
+                    // se perdían paquetes y amerge no sacaba nada (mosaic1, 01/12: 24 de 44 capas, todas
+                    // las de 2-4 pistas, en silencio). Solo se alimenta lo que el filtro pide, así que la
+                    // memoria sigue acotada; el tope de vueltas evita girar sin fin.
+                    for (int round = 0; round < 16; ++round) {
+                        bool step = drain_audio_into_queue();
+                        step |= schedule();
+                        progress |= step;
+                        if (!step) {
+                            break;
+                        }
+                    }
                 } else if (!audio_filter_.frame) {
                     progress |= audio_filter_(audio_cadence[0]);
                 }
