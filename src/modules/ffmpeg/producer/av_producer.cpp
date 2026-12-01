@@ -1052,7 +1052,7 @@ struct AVProducer::Impl
     /// usan: saltos, vueltas de 33 bits o desfases del origen no pueden reservar memoria ni parar el
     /// vídeo. Memoria acotada por diseño: como mucho audio_max_queue_s_ de audio por capa. A cambio la
     /// sincronía labial es la mejor posible (el orden de llegada), con un error de hasta ese margen
-    /// tras un corte de audio. Desactivada = comportamiento anterior, exactamente.
+    /// tras un corte de audio. Activada por defecto; desactivada = comportamiento anterior, exactamente.
     const double                        audio_max_queue_s_  = 0.5;
     bool                                audio_follows_video_ = false;
     std::shared_ptr<AVAudioFifo>        audio_fifo_;
@@ -1176,7 +1176,9 @@ struct AVProducer::Impl
         // Same read-at-point-of-use pattern the module already uses for `threads` and
         // `auto-deinterlace`; no plumbing, and absent config means today's behaviour exactly.
         governor_enabled_    = env::properties().get(L"configuration.ffmpeg.producer.sync.enabled", false);
-        audio_follows_video_ = env::properties().get(L"configuration.ffmpeg.producer.audio-follows-video", false);
+        // Activada por defecto (01/12/2026, decisión del responsable de Mosaic): el vídeo manda. Para
+        // volver al comportamiento anterior, <audio-follows-video>false</audio-follows-video>.
+        audio_follows_video_ = env::properties().get(L"configuration.ffmpeg.producer.audio-follows-video", true);
         governor_target_ =
             std::max(1, env::properties().get(L"configuration.ffmpeg.producer.sync.target-frames", 4));
         governor_band_ =
