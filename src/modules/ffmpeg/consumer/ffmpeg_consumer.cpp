@@ -620,9 +620,13 @@ struct ffmpeg_consumer : public core::frame_consumer
 
                 CASPAR_SCOPE_EXIT { avformat_free_context(oc); };
 
+                // Muxers sin códec por defecto ("segment", que trocea una grabación escribiendo en disco
+                // según graba): antes se quedaban sin streams y el ADD fallaba en write_header. Con
+                // -codec:v / -codec:a explícito el stream se crea (Stream elige el encoder por nombre).
+                // Los formatos con códec por defecto (mpegts, flv...) siguen el mismo camino que antes.
                 std::set<std::string> used_unsuffixed; // filled by the Streams; see Stream::Stream
                 std::optional<Stream> video_stream;
-                if (oc->oformat->video_codec != AV_CODEC_ID_NONE) {
+                if (oc->oformat->video_codec != AV_CODEC_ID_NONE || options.count("codec:v") > 0) {
                     // The default preset is ours, and must not override the operator's: an
                     // unsuffixed `-preset` reaches the encoder now, and a suffixed key would win.
                     if (oc->oformat->video_codec == AV_CODEC_ID_H264 && options.find("preset:v") == options.end() &&
@@ -650,7 +654,7 @@ struct ffmpeg_consumer : public core::frame_consumer
                 }
 
                 std::optional<Stream> audio_stream;
-                if (!no_audio && oc->oformat->audio_codec != AV_CODEC_ID_NONE) {
+                if (!no_audio && (oc->oformat->audio_codec != AV_CODEC_ID_NONE || options.count("codec:a") > 0)) {
                     audio_stream.emplace(
                         oc, ":a", oc->oformat->audio_codec, format_desc, realtime_, depth_, options, used_unsuffixed);
                 }
