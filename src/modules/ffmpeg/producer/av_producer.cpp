@@ -2265,9 +2265,17 @@ AVProducer::AVProducer(std::shared_ptr<core::frame_factory> frame_factory,
 {
 }
 
-core::draw_frame AVProducer::next_frame(const core::video_field field) { return impl_->next_frame(field); }
+core::draw_frame AVProducer::next_frame(const core::video_field field)
+{
+    impl_->input_.mark_pulled();
+    return impl_->next_frame(field);
+}
 
-core::draw_frame AVProducer::prev_frame(const core::video_field field) { return impl_->prev_frame(field); }
+core::draw_frame AVProducer::prev_frame(const core::video_field field)
+{
+    impl_->input_.mark_pulled();
+    return impl_->prev_frame(field);
+}
 
 bool AVProducer::is_ready() { return impl_->is_ready(); }
 

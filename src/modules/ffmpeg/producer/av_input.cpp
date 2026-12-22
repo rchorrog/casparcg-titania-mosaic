@@ -40,7 +40,23 @@ Input::Input(const std::string& filename, std::shared_ptr<diagnostics::graph> gr
     graph_->set_color("input", diagnostics::color(0.7f, 0.4f, 0.4f));
 
     buffer_.set_capacity(256);
-    thread_ = boost::thread([=] { run_read_loop(); });
+    last_pulled_ms_ = now_ms(); // recién creada cuenta como pedida: aún no está en la capa
+    thread_         = boost::thread([=] { run_read_loop(); });
+}
+
+int64_t Input::now_ms() const
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void Input::mark_pulled() { last_pulled_ms_ = now_ms(); }
+
+bool Input::pulled_recently() const
+{
+    // A 25 fps la capa pide un frame cada 40 ms; 300 ms (7 frames) sin pedir = ya no está en la capa.
+    // Tiene que quedarse corto frente a lo que tarda un docker reiniciado en escuchar (~1 s o más).
+    return now_ms() - last_pulled_ms_ < 300;
 }
 
 bool Input::is_live() const
@@ -166,7 +182,24 @@ void Input::run_read_loop()
             if (ic_ && ic_->pb && !(ic_->iformat->flags & AVFMT_NOFILE)) {
                 avio_closep(&ic_->pb);
             }
+            bool parked_logged = false;
             while (!abort_request_) {
+                // Un PLAY nuevo en la capa no destruye esta entrada en el acto: la destrucción va a
+                // un hilo aparte y puede tardar segundos. Si mientras tanto Titania ha reiniciado el
+                // docker, esta entrada vieja reconectaba cada 100 ms y le ganaba al productor nuevo
+                // la única conexión que acepta el docker (listen=1): la casilla nueva se quedaba en
+                // negro hasta abandonar el WAIT (mosaic7, 22/12). Sin capa que la pida, no reconecta.
+                if (local && !pulled_recently()) {
+                    if (!parked_logged) {
+                        CASPAR_LOG(warning) << "av_input[" + filename_
+                                                   + "] no layer pulling from this input; not reconnecting";
+                        parked_logged = true;
+                    }
+                    lock.unlock();
+                    boost::this_thread::sleep_for(boost::chrono::milliseconds(100));
+                    lock.lock();
+                    continue;
+                }
                 try {
                     eof_ = false;
                     internal_reset();

@@ -52,6 +52,9 @@ class Input
     /// PLAY ... WAIT: el primer open se reintenta cada 100 ms fijos y se abandona a los
     /// `timeout_ms`. Llamar antes de `open()`. 0 (por defecto) = comportamiento de siempre.
     void set_wait(int timeout_ms) { wait_timeout_ms_ = timeout_ms; }
+    /// La capa ha pedido un frame. Una entrada TCP local que deja de recibir estas llamadas ya no
+    /// está en ninguna capa (la ha sustituido otro PLAY) y no debe reconectar: ver run_read_loop.
+    void mark_pulled();
     void abort();
     bool eof() const;
     void seek(int64_t ts, bool flush = true);
@@ -74,7 +77,10 @@ class Input
     bool is_live() const;
     bool is_local_tcp() const;
     void request_abort();
+    int64_t now_ms() const;
+    bool    pulled_recently() const;
 
+    std::atomic<int64_t> last_pulled_ms_{0};
     int              wait_timeout_ms_ = 0;
     std::atomic<int> last_probe_ms_{0}; // duración del último avformat_find_stream_info, para el log del WAIT
 
