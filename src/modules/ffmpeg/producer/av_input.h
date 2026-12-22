@@ -75,7 +75,8 @@ class Input
     bool is_local_tcp() const;
     void request_abort();
 
-    int wait_timeout_ms_ = 0;
+    int              wait_timeout_ms_ = 0;
+    std::atomic<int> last_probe_ms_{0}; // duración del último avformat_find_stream_info, para el log del WAIT
 
     std::atomic<int64_t> reconnects_{0};
     std::atomic<bool>    discontinuity_{false};

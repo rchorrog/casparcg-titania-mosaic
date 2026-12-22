@@ -279,7 +279,8 @@ void Input::open()
             if (wait_timeout_ms_ > 0) {
                 // warning y no info: el log de los nodos se queda en warning y esta es la medida que interesa.
                 CASPAR_LOG(warning) << "av_input[" + filename_ + "] WAIT: connected after " << elapsed_ms()
-                                 << " ms (attempt " << attempt << ")";
+                                    << " ms (attempt " << attempt << ", stream probe " << last_probe_ms_.load()
+                                    << " ms)";
             }
             return;
         } catch (...) {
@@ -330,6 +331,17 @@ void Input::internal_reset()
         filename_    = u8(url_parts.second);
     }
 
+    if (is_local_tcp()) {
+        // El docker de la casilla entrega NUT con rawvideo y PCM: todos los parámetros van en la cabecera y
+        // no hace falta sondear. Con los valores por defecto (5 MB / 5 s) avformat_find_stream_info leía
+        // ~2 s de frames (medido en mosaic5 el 22/12/2026) y esos paquetes se reproducen después desde el
+        // principio: atraso permanente de toda la casilla. No se usa fflags=nobuffer: descartaría esos
+        // paquetes pero dejaría start_time en el primero, y el fps=...:start_time del filtro rellenaría el
+        // hueco repitiendo frames (el mismo atraso por otro lado).
+        FF(av_dict_set(&options, "probesize", "32", 0));
+        FF(av_dict_set(&options, "analyzeduration", "100000", 0));
+    }
+
     if (seekable_) {
         CASPAR_LOG(debug) << "av_input[" + filename_ + "] Disabled seeking";
         FF(av_dict_set(&options, "seekable", *seekable_ ? "1" : "0", 0));
@@ -369,7 +381,10 @@ void Input::internal_reset()
         CASPAR_LOG(warning) << "av_input[" + filename_ + "]" << " Unused option " << p.first << "=" << p.second;
     }
 
+    const auto probe_start = std::chrono::steady_clock::now();
     FF(avformat_find_stream_info(ic2.get(), nullptr));
+    last_probe_ms_ = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - probe_start).count());
     ic_ = std::move(ic2);
     {
         std::lock_guard<std::mutex> lock(published_mutex_);
