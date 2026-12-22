@@ -381,7 +381,8 @@ spl::shared_ptr<core::frame_producer> create_producer(const core::frame_producer
     auto wait = contains_param(L"WAIT", params);
 
     try {
-        return spl::make_shared<ffmpeg_producer>(dependencies.frame_factory,
+        // std::make_shared: spl::make_shared admite como mucho 12 argumentos y con `wait` son 13.
+        return spl::shared_ptr<core::frame_producer>(std::make_shared<ffmpeg_producer>(dependencies.frame_factory,
                                                  dependencies.format_desc,
                                                  name,
                                                  path,
@@ -393,7 +394,7 @@ spl::shared_ptr<core::frame_producer> create_producer(const core::frame_producer
                                                  loop,
                                                  seekable,
                                                  scale_mode,
-                                                 wait);
+                                                 wait));
     } catch (...) {
         CASPAR_LOG_CURRENT_EXCEPTION();
     }
