@@ -26,7 +26,8 @@ class AVProducer
                std::optional<int64_t>               duration,
                std::optional<bool>                  loop,
                int                                  seekable,
-               core::frame_geometry::scale_mode     scale_mode);
+               core::frame_geometry::scale_mode     scale_mode,
+               int                                  wait_ms = 0); // PLAY ... WAIT, ver Input::set_wait
 
     core::draw_frame prev_frame(const core::video_field field);
     core::draw_frame next_frame(const core::video_field field);

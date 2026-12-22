@@ -32,6 +32,7 @@
 #include <core/frame/draw_frame.h>
 #include <core/frame/frame_factory.h>
 #include <core/frame/geometry.h>
+#include <core/producer/color/color_producer.h>
 #include <core/producer/frame_producer.h>
 #include <core/video_format.h>
 
@@ -57,11 +58,20 @@ namespace caspar { namespace ffmpeg {
 
 using namespace std::chrono_literals;
 
+// PLAY ... WAIT: tope de la espera a que el docker de la casilla abra su puerto (ver Input::open).
+constexpr int WAIT_TIMEOUT_MS = 10000;
+
 struct ffmpeg_producer : public core::frame_producer
 {
     const std::wstring                   filename_;
     spl::shared_ptr<core::frame_factory> frame_factory_;
     core::video_format_desc              format_desc_;
+
+    // PLAY ... WAIT: negro mientras se espera la señal, hasta el tope; después, capa vacía como
+    // cualquier PLAY sin señal, para que actúe el vigilante de Titania.
+    const bool                            wait_;
+    const std::chrono::steady_clock::time_point created_ = std::chrono::steady_clock::now();
+    core::draw_frame                      black_;
 
     std::shared_ptr<AVProducer> producer_;
 
@@ -77,10 +87,13 @@ struct ffmpeg_producer : public core::frame_producer
                              std::optional<int64_t>               duration,
                              std::optional<bool>                  loop,
                              int                                  seekable,
-                             core::frame_geometry::scale_mode     scale_mode)
+                             core::frame_geometry::scale_mode     scale_mode,
+                             bool                                 wait)
         : filename_(filename)
         , frame_factory_(frame_factory)
         , format_desc_(format_desc)
+        , wait_(wait)
+        , black_(wait ? core::create_color_frame(this, frame_factory_, L"#FF000000") : core::draw_frame{})
         , producer_(new AVProducer(frame_factory_,
                                    format_desc_,
                                    u8(path),
@@ -92,7 +105,8 @@ struct ffmpeg_producer : public core::frame_producer
                                    duration,
                                    loop,
                                    seekable,
-                                   scale_mode))
+                                   scale_mode,
+                                   wait ? WAIT_TIMEOUT_MS : 0))
     {
     }
 
@@ -109,11 +123,23 @@ struct ffmpeg_producer : public core::frame_producer
 
     // frame_producer
 
-    core::draw_frame last_frame(const core::video_field field) override { return producer_->prev_frame(field); }
+    /// PLAY ... WAIT y todavía sin ningún frame, dentro del tope.
+    bool waiting()
+    {
+        return wait_ && !producer_->is_ready() &&
+               std::chrono::steady_clock::now() - created_ < std::chrono::milliseconds(WAIT_TIMEOUT_MS);
+    }
+
+    core::draw_frame last_frame(const core::video_field field) override
+    {
+        auto frame = producer_->prev_frame(field);
+        return !frame && waiting() ? core::draw_frame::still(black_) : frame;
+    }
 
     core::draw_frame receive_impl(const core::video_field field, int nb_samples) override
     {
-        return producer_->next_frame(field);
+        auto frame = producer_->next_frame(field);
+        return !frame && waiting() ? black_ : frame;
     }
 
     std::uint32_t frame_number() const override
@@ -350,6 +376,10 @@ spl::shared_ptr<core::frame_producer> create_producer(const core::frame_producer
     auto vfilter = get_param(L"VF", params, filter_str);
     auto afilter = get_param(L"AF", params, get_param(L"FILTER", params, L""));
 
+    // PLAY 1-2 "tcp://127.0.0.1:24228" WAIT: Titania manda el PLAY justo tras arrancar el docker de la
+    // casilla y CasparCG conecta en cuanto el docker tiene señal (ver Input::open). Sin WAIT, como siempre.
+    auto wait = contains_param(L"WAIT", params);
+
     try {
         return spl::make_shared<ffmpeg_producer>(dependencies.frame_factory,
                                                  dependencies.format_desc,
@@ -362,7 +392,8 @@ spl::shared_ptr<core::frame_producer> create_producer(const core::frame_producer
                                                  duration,
                                                  loop,
                                                  seekable,
-                                                 scale_mode);
+                                                 scale_mode,
+                                                 wait);
     } catch (...) {
         CASPAR_LOG_CURRENT_EXCEPTION();
     }

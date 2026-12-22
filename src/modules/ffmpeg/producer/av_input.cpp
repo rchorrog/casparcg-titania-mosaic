@@ -10,10 +10,12 @@
 #include <common/scope_exit.h>
 
 #include <boost/algorithm/string/case_conv.hpp>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/property_tree/ptree.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 
 #ifdef _MSC_VER
@@ -51,6 +53,17 @@ bool Input::is_live() const
 
     const auto scheme = caspar::protocol_split(u16(filename_)).first;
     return LIVE_PROTOCOLS.find(boost::to_lower_copy(scheme)) != LIVE_PROTOCOLS.end();
+}
+
+bool Input::is_local_tcp() const
+{
+    // El docker de cada casilla del mosaico escucha en TCP local (ffmpeg -f nut tcp://127.0.0.1:N?listen=1).
+    // Un intento rechazado en local no cuesta nada, y cada milisegundo entre intentos es atraso: mientras
+    // CasparCG no conecta, el docker sigue recibiendo la señal y la acumula, y como luego se consume a la
+    // cadencia del canal ese atraso no se recupera nunca. Por eso aquí el reintento es de 100 ms fijos y no
+    // la espera creciente hasta 5 s, pensada para no saturar un origen remoto caído.
+    return boost::istarts_with(filename_, "tcp://127.") || boost::istarts_with(filename_, "tcp://localhost") ||
+           boost::istarts_with(filename_, "tcp://[::1]");
 }
 
 void Input::run_read_loop()
@@ -126,10 +139,12 @@ void Input::run_read_loop()
 
             // Exponential backoff to 5 s. Twenty tiles all retrying a dead switch at frame rate
             // would be its own outage.
-            backoff_ms = backoff_ms == 0 ? 100 : std::min(backoff_ms * 2, 5000);
+            // TCP local (docker del mosaico): 100 ms fijos, ver is_local_tcp().
+            const bool local = is_local_tcp();
+            backoff_ms       = local ? 100 : (backoff_ms == 0 ? 100 : std::min(backoff_ms * 2, 5000));
 
             const auto attempt = reconnects_.fetch_add(1) + 1;
-            if (attempt == 1 || attempt % 20 == 0) {
+            if (attempt == 1 || attempt % (local ? 600 : 20) == 0) {
                 // Latched: once when it starts, then rarely. A per-attempt log across twenty
                 // layers buries everything else in the file.
                 CASPAR_LOG(warning) << "av_input[" + filename_ + "] read failed; reopening (attempt "
@@ -159,7 +174,7 @@ void Input::run_read_loop()
                     break;
                 } catch (...) {
                     // Sigue caída. Sin log aquí: el contador de arriba ya lo cuenta.
-                    backoff_ms = std::min(backoff_ms * 2, 5000);
+                    backoff_ms = local ? 100 : std::min(backoff_ms * 2, 5000);
                     lock.unlock();
                     boost::this_thread::sleep_for(boost::chrono::milliseconds(backoff_ms));
                     lock.lock();
@@ -244,18 +259,41 @@ void Input::open()
     // Same backoff and latched log as the read loop. A file still fails at once, as before.
     // Destroying the producer ends it: `abort()` makes the open return AVERROR_EXIT, which is
     // rethrown, and the sleep is an interruption point for `thread_.interrupt()`.
+    //
+    // PLAY ... WAIT (`wait_timeout_ms_` > 0): Titania manda el PLAY justo después de arrancar el docker,
+    // sin espera fija, y la casilla conecta en cuanto el docker abre su puerto, es decir, en cuanto
+    // tiene señal. Reintento de 100 ms fijos y abandono al tope: la capa queda vacía y el vigilante de
+    // Titania actúa. Medido en mosaic7 el 22/12/2026 (TQL MLC 12, 23,6 Mbps): el docker abre el puerto a
+    // los 1,37 s y con la espera fija de 4 s la casilla arrastraba ~2,6 s de atraso permanente.
+    const bool fixed_backoff = wait_timeout_ms_ > 0 || is_local_tcp();
+    const auto started       = std::chrono::steady_clock::now();
+    const auto elapsed_ms    = [&] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+            .count();
+    };
+
     int backoff_ms = 0;
     for (int64_t attempt = 1;; ++attempt) {
         try {
             reset();
+            if (wait_timeout_ms_ > 0) {
+                CASPAR_LOG(info) << "av_input[" + filename_ + "] WAIT: connected after " << elapsed_ms()
+                                 << " ms (attempt " << attempt << ")";
+            }
             return;
         } catch (...) {
             if (!is_live() || abort_request_) {
                 throw;
             }
 
-            backoff_ms = backoff_ms == 0 ? 100 : std::min(backoff_ms * 2, 5000);
-            if (attempt == 1 || attempt % 20 == 0) {
+            if (wait_timeout_ms_ > 0 && elapsed_ms() >= wait_timeout_ms_) {
+                CASPAR_LOG(warning) << "av_input[" + filename_ + "] WAIT: no signal after " << elapsed_ms()
+                                    << " ms; giving up (attempt " << attempt << ")";
+                throw;
+            }
+
+            backoff_ms = fixed_backoff ? 100 : (backoff_ms == 0 ? 100 : std::min(backoff_ms * 2, 5000));
+            if (attempt == 1 || attempt % (fixed_backoff ? 600 : 20) == 0) {
                 CASPAR_LOG(warning) << "av_input[" + filename_ + "] open failed; retrying (attempt " << attempt
                                     << ", backoff " << backoff_ms << " ms)";
             }

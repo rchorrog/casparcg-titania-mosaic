@@ -49,6 +49,9 @@ class Input
     /// First open, from the producer thread. Like `reset`, but a live input that fails to open
     /// is retried until it opens or the producer is destroyed. See `Input::open`.
     void open();
+    /// PLAY ... WAIT: el primer open se reintenta cada 100 ms fijos y se abandona a los
+    /// `timeout_ms`. Llamar antes de `open()`. 0 (por defecto) = comportamiento de siempre.
+    void set_wait(int timeout_ms) { wait_timeout_ms_ = timeout_ms; }
     void abort();
     bool eof() const;
     void seek(int64_t ts, bool flush = true);
@@ -69,7 +72,10 @@ class Input
     void internal_reset();
     void run_read_loop();
     bool is_live() const;
+    bool is_local_tcp() const;
     void request_abort();
+
+    int wait_timeout_ms_ = 0;
 
     std::atomic<int64_t> reconnects_{0};
     std::atomic<bool>    discontinuity_{false};

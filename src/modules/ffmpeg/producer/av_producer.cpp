@@ -1150,7 +1150,8 @@ struct AVProducer::Impl
          std::optional<int64_t>               duration,
          bool                                 loop,
          int                                  seekable,
-         core::frame_geometry::scale_mode     scale_mode)
+         core::frame_geometry::scale_mode     scale_mode,
+         int                                  wait_ms)
         : frame_factory_(frame_factory)
         , format_desc_(format_desc)
         , format_tb_({format_desc.duration, format_desc.time_scale * format_desc.field_count})
@@ -1199,6 +1200,9 @@ struct AVProducer::Impl
         update_state();
 
         CASPAR_LOG(debug) << print() << " seekable: " << seekable_;
+
+        // Antes de arrancar el hilo: es él quien hace el primer open.
+        input_.set_wait(wait_ms);
 
         thread_ = boost::thread([=] {
             try {
@@ -2243,7 +2247,8 @@ AVProducer::AVProducer(std::shared_ptr<core::frame_factory> frame_factory,
                        std::optional<int64_t>               duration,
                        std::optional<bool>                  loop,
                        int                                  seekable,
-                       core::frame_geometry::scale_mode     scale_mode)
+                       core::frame_geometry::scale_mode     scale_mode,
+                       int                                  wait_ms)
     : impl_(new Impl(std::move(frame_factory),
                      std::move(format_desc),
                      std::move(name),
@@ -2255,7 +2260,8 @@ AVProducer::AVProducer(std::shared_ptr<core::frame_factory> frame_factory,
                      std::move(duration),
                      std::move(loop.value_or(false)),
                      seekable,
-                     scale_mode))
+                     scale_mode,
+                     wait_ms))
 {
 }
 
