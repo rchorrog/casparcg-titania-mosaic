@@ -277,7 +277,8 @@ void Input::open()
         try {
             reset();
             if (wait_timeout_ms_ > 0) {
-                CASPAR_LOG(info) << "av_input[" + filename_ + "] WAIT: connected after " << elapsed_ms()
+                // warning y no info: el log de los nodos se queda en warning y esta es la medida que interesa.
+                CASPAR_LOG(warning) << "av_input[" + filename_ + "] WAIT: connected after " << elapsed_ms()
                                  << " ms (attempt " << attempt << ")";
             }
             return;

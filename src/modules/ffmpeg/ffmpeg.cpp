@@ -86,6 +86,13 @@ void log_callback(void* ptr, int level, const char* fmt, va_list vl)
         return;
     }
 
+    // Docker de una casilla del mosaico que aún no escucha (PLAY ... WAIT) o que se está reiniciando: CasparCG
+    // reintenta cada 100 ms (Input::open / run_read_loop) y ya deja su propio aviso espaciado de los reintentos.
+    // Sin este filtro serían 10 líneas de error por segundo y casilla mientras la señal no vuelva.
+    if (strstr(line, "Connection to tcp://127.") != nullptr && strstr(line, "Connection refused") != nullptr) {
+        return;
+    }
+
     try {
         if (level == AV_LOG_VERBOSE)
             CASPAR_LOG(trace) << L"[ffmpeg] " << line;
