@@ -93,7 +93,7 @@ struct ffmpeg_producer : public core::frame_producer
         , frame_factory_(frame_factory)
         , format_desc_(format_desc)
         , wait_(wait)
-        , black_(wait ? core::create_color_frame(this, frame_factory_, L"#FF000000") : core::draw_frame{})
+        , black_(wait ? core::create_color_frame(this, frame_factory_, 0xFF000000u) : core::draw_frame{})
         , producer_(new AVProducer(frame_factory_,
                                    format_desc_,
                                    u8(path),
