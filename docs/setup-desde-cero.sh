@@ -806,6 +806,8 @@ After=network.target
 Type=simple
 User=titania
 WorkingDirectory=/home/titania/mosaic/casparcg
+# Lock de Chromium/CEF: lleva el hostname y, si el equipo se renombra, CEF no arranca (sin HTML). Nombres explícitos (systemd no expande '*').
+ExecStartPre=-/usr/bin/rm -f /home/titania/mosaic/casparcg/cef-cache/SingletonLock /home/titania/mosaic/casparcg/cef-cache/SingletonCookie /home/titania/mosaic/casparcg/cef-cache/SingletonSocket
 ExecStart=/home/titania/mosaic/casparcg/bin/casparcg
 Restart=on-failure
 RestartSec=5
@@ -1005,7 +1007,9 @@ User=titania
 Group=titania
 WorkingDirectory=${MOSAIC_DIR}
 ExecStartPre=/usr/bin/mkdir -p ${MOSAIC_DIR}/cef-cache
-ExecStartPre=/usr/bin/rm -rf ${MOSAIC_DIR}/cef-cache/*
+# Lock de Chromium/CEF: lleva el hostname y, si el equipo se renombra, CEF no arranca (sin HTML). Nombres explícitos:
+# systemd no expande '*' (el antiguo "rm -rf cef-cache/*" no hacía nada). El '-' evita que un fallo impida arrancar.
+ExecStartPre=-/usr/bin/rm -f ${MOSAIC_DIR}/cef-cache/SingletonLock ${MOSAIC_DIR}/cef-cache/SingletonCookie ${MOSAIC_DIR}/cef-cache/SingletonSocket
 ExecStart=/usr/bin/casparcg-server-2.5 ${MOSAIC_DIR}/casparcg_webrtc.config
 Restart=on-failure
 RestartSec=5
