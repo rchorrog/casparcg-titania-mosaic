@@ -1356,6 +1356,13 @@ struct AVProducer::Impl
                         }
                     }
                 }
+                // Recorte de atraso del docker local (Input::try_pop): sin resembrar aquí, `vf_fps`
+                // rellenaría el hueco tirado repitiendo frames y el atraso seguiría igual.
+                int64_t trim_time = AV_NOPTS_VALUE;
+                if (input_.take_trim(trim_time)) {
+                    discontinuity = true;
+                    resync_time   = trim_time;
+                }
 
                 if (discontinuity) {
                     discontinuities_ += 1;

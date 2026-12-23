@@ -2,6 +2,7 @@
 
 #include <common/diagnostics/graph.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -55,6 +56,9 @@ class Input
     /// La capa ha pedido un frame. Una entrada TCP local que deja de recibir estas llamadas ya no
     /// está en ninguna capa (la ha sustituido otro PLAY) y no debe reconectar: ver run_read_loop.
     void mark_pulled();
+    /// Recorte de atraso en tcp://127.*: true (una vez) si try_pop ha tirado paquetes viejos; `time`
+    /// (AV_TIME_BASE) es donde empieza la parte que se conserva, para resembrar ahí los filtros.
+    bool take_trim(int64_t& time);
     void abort();
     bool eof() const;
     void seek(int64_t ts, bool flush = true);
@@ -81,6 +85,13 @@ class Input
     bool    pulled_recently() const;
 
     std::atomic<int64_t> last_pulled_ms_{0};
+
+    // Recorte de atraso (solo tcp://127.*): PTS más nuevo recibido por stream, en AV_TIME_BASE.
+    bool                              local_tcp_ = false;
+    std::array<std::atomic<int64_t>, 8> newest_us_{};
+    std::atomic<bool>                 trimmed_{false};
+    std::atomic<int64_t>              trim_time_{0};
+    int64_t                           trim_drops_ = 0;
     int              wait_timeout_ms_ = 0;
     std::atomic<int> last_probe_ms_{0}; // duración del último avformat_find_stream_info, para el log del WAIT
 

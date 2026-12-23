@@ -40,6 +40,10 @@ Input::Input(const std::string& filename, std::shared_ptr<diagnostics::graph> gr
     graph_->set_color("input", diagnostics::color(0.7f, 0.4f, 0.4f));
 
     buffer_.set_capacity(256);
+    local_tcp_ = is_local_tcp();
+    for (auto& n : newest_us_) {
+        n = AV_NOPTS_VALUE;
+    }
     last_pulled_ms_ = now_ms(); // recién creada cuenta como pedida: aún no está en la capa
     thread_         = boost::thread([=] { run_read_loop(); });
 }
@@ -135,6 +139,16 @@ void Input::run_read_loop()
                     packet = nullptr;
                 } else {
                     FF_RET(ret, "av_read_frame");
+                }
+
+                // Recorte de atraso (ver try_pop): se apunta el PTS del último paquete llegado de
+                // cada stream. Se asigna, no se toma el máximo: tras una vuelta de 33 bits o un salto
+                // hacia atrás del origen, el máximo dejaría todo lo nuevo por "viejo".
+                if (local_tcp_ && ret >= 0 && packet && packet->pts != AV_NOPTS_VALUE &&
+                    packet->stream_index >= 0 && packet->stream_index < static_cast<int>(newest_us_.size())) {
+                    packet->time_base = ic_->streams[packet->stream_index]->time_base;
+                    newest_us_[packet->stream_index] =
+                        av_rescale_q(packet->pts, packet->time_base, AVRational{1, AV_TIME_BASE});
                 }
             }
 
@@ -240,8 +254,57 @@ int Input::interrupt_cb(void* ctx)
 bool Input::try_pop(std::shared_ptr<AVPacket>& packet)
 {
     auto result = buffer_.try_pop(packet);
+
+    // Recorte de atraso en el docker de la casilla (tcp://127.*). Al conectar, el docker suelta de
+    // golpe lo que leyó mientras sondeaba (~1 s o más) y eso se quedaba en este búfer como atraso
+    // permanente: se consume a la cadencia del canal (mosaic7, 22/12: 1,6 s del multicast a la
+    // capa). El docker manda rawvideo y PCM, cada paquete es independiente, así que se tiran los
+    // que van más de 200 ms por detrás del último llegado de su stream. Tirar solo no basta: el
+    // `fps` del filtro rellenaría el hueco repitiendo frames. Por eso take_trim() avisa al
+    // productor para que resiembre los filtros en el primer paquete que se conserva.
+    if (local_tcp_) {
+        int64_t dropped   = 0;
+        int64_t last_drop = 0;
+        while (result && packet && packet->pts != AV_NOPTS_VALUE && packet->time_base.den > 0 &&
+               packet->stream_index >= 0 && packet->stream_index < static_cast<int>(newest_us_.size())) {
+            const auto us     = av_rescale_q(packet->pts, packet->time_base, AVRational{1, AV_TIME_BASE});
+            const auto newest = newest_us_[packet->stream_index].load();
+            if (newest == AV_NOPTS_VALUE || newest - us <= 200000) {
+                if (dropped > 0) {
+                    trim_time_ = us;
+                    trimmed_   = true;
+                    trim_drops_ += 1;
+                    if (trim_drops_ == 1 || trim_drops_ % 25 == 0) {
+                        CASPAR_LOG(warning) << "av_input[" + filename_ + "] dropped " << dropped
+                                            << " stale packets; timeline resynchronised (" << trim_drops_
+                                            << " so far)";
+                    }
+                }
+                break;
+            }
+            dropped += 1;
+            last_drop = us;
+            result    = buffer_.try_pop(packet);
+        }
+        if (dropped > 0 && !result) {
+            // Se ha vaciado el búfer tirando: el siguiente paquete ya será reciente; se resiembra
+            // en el último tirado, que es lo más cerca que hay de él.
+            trim_time_ = last_drop;
+            trimmed_   = true;
+        }
+    }
+
     graph_->set_value("input", (static_cast<double>(buffer_.size()) / buffer_.capacity()));
     return result;
+}
+
+bool Input::take_trim(int64_t& time)
+{
+    if (trimmed_.exchange(false)) {
+        time = trim_time_;
+        return true;
+    }
+    return false;
 }
 
 std::shared_ptr<AVFormatContext> Input::context() const
